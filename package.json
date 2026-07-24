@@ -2,10 +2,26 @@
   "name": "xlock",
   "version": "0.1.0",
   "type": "module",
+  "description": "A local macOS menu bar app that locks X unless Codex is actively working.",
+  "license": "MIT",
+  "author": "Bryant Tam",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bryntam/XLock.git"
+  },
+  "homepage": "https://github.com/bryntam/XLock#readme",
+  "bugs": {
+    "url": "https://github.com/bryntam/XLock/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "menu-bar": "swift run XLockMenuBar",
     "package-app": "bash scripts/package-macos-app.sh",
+    "package-release": "bash scripts/package-macos-release.sh",
     "start": "node service.mjs",
+    "stop-app": "node cli.mjs stop-app",
     "launch": "node cli.mjs launch",
     "status": "node cli.mjs status",
     "lock": "node cli.mjs lock",

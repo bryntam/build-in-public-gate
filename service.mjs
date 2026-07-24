@@ -2,17 +2,22 @@ import { createServer } from "node:http";
 import { execFile } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { randomBytes } from "node:crypto";
 
 const root = dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT || 47831);
-const stateFile = resolve(root, "artifacts/state.json");
+const dataDir = process.env.XLOCK_DATA_DIR || resolve(homedir(), "Library/Application Support/XLock");
+const stateFile = resolve(dataDir, "state.json");
+const authFile = resolve(dataDir, "auth.json");
 const twitterUrl = "https://x.com/home";
 const codexApp = "Codex";
 const preferredBrowser = process.env.BIPG_BROWSER || "Arc";
 const maxSessionSeconds = Number(process.env.BIPG_MAX_SESSION_SECONDS || 60 * 60);
 const autoFocus = process.env.BIPG_AUTO_FOCUS !== "0";
+const enableDevEndpoints = process.env.XLOCK_ENABLE_DEV_ENDPOINTS === "1";
 
 const initialState = {
   locked: false,
@@ -28,6 +33,7 @@ const initialState = {
 };
 
 let state = await loadState();
+const auth = await loadAuth();
 
 async function loadState() {
   if (!existsSync(stateFile)) return { ...initialState };
@@ -46,6 +52,33 @@ async function loadState() {
 async function saveState() {
   await mkdir(dirname(stateFile), { recursive: true });
   await writeFile(stateFile, `${JSON.stringify(state, null, 2)}\n`);
+}
+
+async function loadAuth() {
+  try {
+    const loaded = JSON.parse(await readFile(authFile, "utf8"));
+    if (typeof loaded.token === "string" && loaded.token.length >= 32) return loaded;
+  } catch {
+    // Create a token for this local install.
+  }
+
+  const next = {
+    token: randomBytes(32).toString("hex"),
+    createdAt: new Date().toISOString()
+  };
+  await mkdir(dirname(authFile), { recursive: true });
+  await writeFile(authFile, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+  return next;
+}
+
+function hasValidToken(request) {
+  return request.headers["x-xlock-token"] === auth.token;
+}
+
+function requireToken(request, response) {
+  if (hasValidToken(request)) return true;
+  send(response, 401, { ok: false, error: "Unauthorized" });
+  return false;
 }
 
 function osascript(script) {
@@ -186,10 +219,8 @@ async function readJson(request) {
 function send(response, status, data, headers = {}) {
   response.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
-    "access-control-allow-origin": "*",
     "access-control-allow-methods": "GET,POST,OPTIONS",
-    "access-control-allow-headers": "content-type",
-    "access-control-allow-private-network": "true",
+    "access-control-allow-headers": "content-type,x-xlock-token",
     ...headers
   });
   response.end(JSON.stringify(data, null, 2));
@@ -237,7 +268,7 @@ async function refresh(){
   mode.textContent = data.locked ? (data.twitterAllowed ? 'unlocked' : 'locked') : 'unlocked';
   meta.textContent = (data.locked ? data.mode : 'off') + ' · ' + data.sessionSource + ' · ' + data.elapsedSeconds + 's' + (data.autoEndedAt ? ' · auto-locked' : '');
 }
-async function post(path){ await fetch(path,{method:'POST'}); await refresh(); }
+async function post(path){ await fetch(path,{method:'POST',headers:{'x-xlock-token':'${auth.token}'}}); await refresh(); }
 refresh(); setInterval(refresh, 1000);
 </script>`;
 }
@@ -248,22 +279,23 @@ const server = createServer(async (request, response) => {
   if (request.method === "OPTIONS") return send(response, 204, {});
   if (request.method === "GET" && url.pathname === "/") return html(response, dashboard());
   if (request.method === "GET" && url.pathname === "/status") return send(response, 200, { ok: true, data: publicState() });
-  if (request.method === "POST" && (url.pathname === "/gate/lock" || url.pathname === "/gate/arm")) return send(response, 200, { ok: true, data: await lockGate() });
-  if (request.method === "POST" && (url.pathname === "/gate/unlock" || url.pathname === "/gate/pause")) return send(response, 200, { ok: true, data: await unlockGate() });
-  if (request.method === "POST" && url.pathname === "/session/start") return send(response, 403, { ok: false, error: "X only unlocks from a Codex build signal." });
-  if (request.method === "POST" && url.pathname === "/dev/session/start") return send(response, 200, { ok: true, data: await startSession("dev") });
-  if (request.method === "POST" && url.pathname === "/session/end") return send(response, 200, { ok: true, data: await endSession() });
-  if (request.method === "POST" && url.pathname === "/codex-hook/start") return send(response, 200, { ok: true, data: await startSession("codex") });
-  if (request.method === "POST" && url.pathname === "/codex-hook/stop") return send(response, 200, { ok: true, data: await endSession() });
-  if (request.method === "POST" && url.pathname === "/focus/twitter") { await openTwitter(); return send(response, 200, { ok: true, data: publicState() }); }
-  if (request.method === "POST" && url.pathname === "/focus/codex") { await focusCodex(); return send(response, 200, { ok: true, data: publicState() }); }
-  if (request.method === "POST" && url.pathname === "/codex-hook/trust") { await trustHooksHelper(); return send(response, 200, { ok: true, data: publicState() }); }
   if (request.method === "POST" && url.pathname === "/extension/heartbeat") {
     const body = await readJson(request);
     state = { ...state, lastHeartbeatAt: new Date().toISOString(), lastHeartbeatUrl: typeof body.url === "string" ? body.url : null };
     await saveState();
     return send(response, 200, { ok: true, data: publicState() });
   }
+  if (request.method === "POST" && !requireToken(request, response)) return;
+  if (request.method === "POST" && (url.pathname === "/gate/lock" || url.pathname === "/gate/arm")) return send(response, 200, { ok: true, data: await lockGate() });
+  if (request.method === "POST" && (url.pathname === "/gate/unlock" || url.pathname === "/gate/pause")) return send(response, 200, { ok: true, data: await unlockGate() });
+  if (request.method === "POST" && url.pathname === "/session/start") return send(response, 403, { ok: false, error: "X only unlocks from a Codex build signal." });
+  if (request.method === "POST" && url.pathname === "/dev/session/start" && enableDevEndpoints) return send(response, 200, { ok: true, data: await startSession("dev") });
+  if (request.method === "POST" && url.pathname === "/session/end") return send(response, 200, { ok: true, data: await endSession() });
+  if (request.method === "POST" && url.pathname === "/codex-hook/start") return send(response, 200, { ok: true, data: await startSession("codex") });
+  if (request.method === "POST" && url.pathname === "/codex-hook/stop") return send(response, 200, { ok: true, data: await endSession() });
+  if (request.method === "POST" && url.pathname === "/focus/twitter") { await openTwitter(); return send(response, 200, { ok: true, data: publicState() }); }
+  if (request.method === "POST" && url.pathname === "/focus/codex") { await focusCodex(); return send(response, 200, { ok: true, data: publicState() }); }
+  if (request.method === "POST" && url.pathname === "/codex-hook/trust") { await trustHooksHelper(); return send(response, 200, { ok: true, data: publicState() }); }
   return send(response, 404, { ok: false, error: "Not found" });
 });
 

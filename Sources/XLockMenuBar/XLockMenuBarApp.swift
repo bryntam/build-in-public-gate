@@ -17,7 +17,7 @@ final class XLockMenuBarApp: NSObject, NSApplicationDelegate {
 
   override init() {
     let projectRoot = ProjectRoot.find()
-    let client = XLockClient(serviceURL: URL(string: "http://localhost:47831")!)
+    let client = XLockClient(serviceURL: URL(string: "http://localhost:47831")!, projectRoot: projectRoot)
     self.projectRoot = projectRoot
     self.appState = XLockAppState(client: client)
     self.shellRunner = ShellRunner(projectRoot: projectRoot)
@@ -155,7 +155,10 @@ final class XLockMenuBarApp: NSObject, NSApplicationDelegate {
   }
 
   @objc private func quit() {
-    NSApp.terminate(nil)
+    Task {
+      _ = await shellRunner.run("npm run stop-app")
+      NSApp.terminate(nil)
+    }
   }
 
   private func post(_ path: String) {

@@ -1,16 +1,19 @@
 #!/usr/bin/env node
 
 import { spawn } from "node:child_process";
-import { appendFile, mkdir } from "node:fs/promises";
+import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const logPath = resolve(root, "artifacts/notify-events.jsonl");
 const baseUrl = process.env.BIPG_URL || "http://localhost:47831";
 const args = process.argv.slice(2);
 const originalNotifyCommand = args[0] || null;
 const originalNotifyArgs = args.slice(1);
+const dataDir = process.env.XLOCK_DATA_DIR || resolve(homedir(), "Library/Application Support/XLock");
+const logPath = resolve(dataDir, "notify-events.jsonl");
+const authPath = resolve(dataDir, "auth.json");
 
 async function log(event) {
   await mkdir(dirname(logPath), { recursive: true });
@@ -21,6 +24,16 @@ async function log(event) {
   })}\n`);
 }
 
+async function readToken() {
+  if (process.env.BIPG_TOKEN) return process.env.BIPG_TOKEN;
+  try {
+    const auth = JSON.parse(await readFile(authPath, "utf8"));
+    return typeof auth.token === "string" ? auth.token : null;
+  } catch {
+    return null;
+  }
+}
+
 async function blockTwitterIfTurnEnded() {
   if (!args.includes("turn-ended")) {
     await log({ stage: "ignored", reason: "not turn-ended" });
@@ -28,8 +41,10 @@ async function blockTwitterIfTurnEnded() {
   }
 
   try {
+    const token = await readToken();
     const response = await fetch(`${baseUrl}/codex-hook/stop`, {
       method: "POST",
+      headers: token ? { "x-xlock-token": token } : {},
       signal: AbortSignal.timeout(2000)
     });
     await log({ stage: response.ok ? "blocked" : "block-failed", status: response.status });

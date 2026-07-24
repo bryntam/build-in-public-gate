@@ -10,11 +10,4 @@ async function refresh() {
     status.textContent = "Local service is not running";
   }
 }
-async function post(path) {
-  await fetch(`${serviceUrl}${path}`, { method: "POST" });
-  await refresh();
-}
-lock.onclick = () => post("/gate/lock");
-unlock.onclick = () => post("/gate/unlock");
-end.onclick = () => post("/session/end");
 refresh();

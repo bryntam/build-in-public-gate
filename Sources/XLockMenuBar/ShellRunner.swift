@@ -14,6 +14,7 @@ final class ShellRunner: @unchecked Sendable {
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
         process.arguments = ["-lc", command]
         process.currentDirectoryURL = projectRoot
+        process.environment = Self.environmentWithDeveloperPath()
 
         let outputPipe = Pipe()
         let errorPipe = Pipe()
@@ -40,5 +41,16 @@ final class ShellRunner: @unchecked Sendable {
         }
       }
     }
+  }
+
+  private static func environmentWithDeveloperPath() -> [String: String] {
+    var environment = ProcessInfo.processInfo.environment
+    let commonPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    if let path = environment["PATH"], !path.isEmpty {
+      environment["PATH"] = "\(commonPath):\(path)"
+    } else {
+      environment["PATH"] = commonPath
+    }
+    return environment
   }
 }

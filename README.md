@@ -4,161 +4,143 @@ XLock is a local macOS MVP for people who build with Codex and post on X.
 
 X unlocks only while Codex works. When Codex is done, X is locked with an overlay without closing the tab, so drafts stay in place.
 
-## Status
+## What You Need
 
-This is a weekend-project MVP. The long-term direction is a native macOS menu bar app.
+- macOS 14+
+- Node.js 20+
+- Codex Desktop or Codex CLI
+- Arc, Chrome, or another Chromium browser that supports unpacked extensions
 
-Current shape:
+## Install
 
+1. Download `XLock-0.1.0-macos.zip` from the GitHub release.
+2. Unzip it.
+3. Move `XLock.app` to `/Applications`.
+4. Open `XLock.app`.
+
+If macOS warns that the app is from an unidentified developer, right-click `XLock.app`, choose **Open**, then confirm. This MVP is not notarized yet.
+
+XLock appears in the macOS menu bar. It does not show a Dock icon.
+
+Note: XLock currently requires Node.js 20+ to be installed on your Mac.
+
+## Browser Extension
+
+XLock needs its local browser extension to block X.
+
+1. Click the XLock menu bar item.
+2. Choose **Open Extension Folder**.
+3. Open `arc://extensions` or `chrome://extensions`.
+4. Turn on **Developer mode**.
+5. Choose **Load unpacked**.
+6. Select the `extension` folder that XLock opened.
+7. Open or refresh `https://x.com`.
+
+Run **Run Health Check** from the XLock menu. The extension should show as connected after X is open.
+
+## Codex Setup
+
+XLock also needs Codex hooks so it knows when Codex starts and stops working.
+
+1. Click the XLock menu bar item.
+2. Choose **Install/Repair Codex Hooks**.
+3. If Codex asks you to trust hooks, open `/hooks` in Codex and trust the XLock hook.
+4. Choose **Run Health Check**.
+
+By default, XLock hooks respond to Codex activity from any workspace. Advanced users can scope hooks to one project by running `BIPG_WORKSPACE=/path/to/project npm run hook-install` from a source checkout.
+
+## How It Works
+
+- **Unlocked** means XLock leaves X alone.
+- **Locked + Codex idle** means X is blocked.
+- **Locked + Codex working** means X is available while Codex is building.
+
+Use **Lock XLock** when you want to build with Codex and post on X at the same time. Use **Unlock XLock** when you want normal browsing.
+
+## Security and Permissions
+
+XLock is local-first. It runs a Node service on `127.0.0.1:47831`, stores local runtime files in `~/Library/Application Support/XLock`, and talks to the browser extension over localhost.
+
+The local control API uses a per-install token for actions that change state or focus apps. `GET /status` and extension heartbeat are intentionally lightweight local endpoints.
+
+The browser extension requests access to:
+
+- `https://x.com/*`
+- `https://twitter.com/*`
+- `http://localhost:47831/*`
+
+Codex hooks are installed into `~/.codex/hooks.json`. XLock preserves existing hooks, removes older XLock hook entries, writes the updated file, and creates a timestamped backup before changing an existing hooks file.
+
+## Uninstall
+
+1. Quit XLock from the menu bar.
+2. Remove the unpacked XLock extension from `arc://extensions` or `chrome://extensions`.
+3. Remove XLock hook entries from `~/.codex/hooks.json`, or restore the latest `~/.codex/hooks.json.xlock-backup-*` file.
+4. Delete `XLock.app` from `/Applications`.
+5. Delete `~/Library/Application Support/XLock` if you want to remove local XLock state and logs.
+
+## Build From Source
+
+Clone the repo, then run:
+
+```sh
+npm run package-release
+```
+
+The installable zip is written to:
+
+```text
+dist/releases/
+```
+
+For local development:
+
+```sh
+npm run menu-bar
+npm run package-app
+```
+
+`npm run package-app` writes `dist/XLock.app`. `npm run package-release` creates `dist/releases/XLock-0.1.0-macos.zip`, writes a SHA-256 checksum, and refuses to overwrite an existing release artifact.
+
+## Local Architecture
+
+- Native macOS menu bar app
 - Local Node service on `http://localhost:47831`
 - Chromium extension for Arc/Chrome
 - Codex hook integration
 - Codex session-file watcher fallback
-- Codex `notify` fallback for turn-ended blocking
 
-## Requirements
-
-- macOS
-- Node.js 20+
-- Codex Desktop or Codex CLI
-- Arc, Chrome, or another Chromium browser that can load unpacked extensions
-
-## Run
+## Useful Commands
 
 ```sh
 npm run launch
-```
-
-The dashboard is at:
-
-```text
-http://localhost:47831
-```
-
-## Menu Bar App
-
-On the `macos-menu-bar-app` branch, XLock also includes a native Swift menu bar wrapper around the existing local engine.
-
-Run it in development:
-
-```sh
-npm run menu-bar
-```
-
-Build a local app bundle:
-
-```sh
-npm run package-app
-open dist/XLock.app
-```
-
-The menu bar app starts the existing Node service/session watcher, polls the local status endpoint, and gives quick controls for:
-
-- Lock XLock / Unlock XLock
-- Open X
-- Block Now
-- Back to Codex
-- Settings...
-- Open Extension Folder
-- Install/Repair Codex Hooks
-- Run Health Check
-
-`Settings...` opens the native macOS settings window for controls, setup actions, system status, and the latest health check result.
-
-Use **Unlock XLock** when you are not actively building and posting at the same time. While unlocked, XLock leaves X alone and ignores Codex start/stop signals. Use **Lock XLock** when you want the build-and-post loop: X is locked while Codex is idle and unlocks only during Codex work.
-
-## Extension
-
-Load this folder as an unpacked extension in Arc or Chrome:
-
-```text
-extension
-```
-
-When XLock is unlocked, X is normal. When XLock is locked and idle, X gets an overlay and the tab stays open. When Codex starts a build turn, the overlay is removed. There is no manual unlock button, because X should stay locked when XLock is locked and Codex is not working.
-
-## Codex Hooks
-
-Install the guarded global Codex hook:
-
-```sh
-npm run hook-install
-```
-
-By default, the hook is guarded to the directory where you run the command. Override it with:
-
-```sh
-BIPG_WORKSPACE=/path/to/your/project npm run hook-install
-```
-
-After installing, open `/hooks` in Codex and trust the hook if prompted.
-
-To check hook events:
-
-```sh
-npm run watch-hooks
-npm run hook-status
-```
-
-## Session Watcher
-
-The Desktop app writes live turn events to `~/.codex/sessions`. The session watcher follows the newest session JSONL file and unlocks X when it sees a fresh user turn or task start. It locks X again when it sees task completion.
-
-Run it in the foreground:
-
-```sh
-npm run watch-sessions
-```
-
-To test the watcher without waiting for a real Codex turn:
-
-```sh
-npm run probe-session-watcher
-```
-
-## Notify Fallback
-
-The install can wrap Codex's existing `notify` command with:
-
-```text
-scripts/codex-notify-wrapper.mjs
-```
-
-When Codex sends `turn-ended`, the wrapper posts to `/codex-hook/stop`, so X gets locked when the chat finishes even if lifecycle hooks do not fire.
-
-To test only this fallback:
-
-```sh
-npm run probe-notify
-```
-
-## Proof
-
-```sh
+npm run lock
+npm run unlock
 npm run proof
 npm run completion
 ```
 
-`proof` verifies:
+`proof` verifies the local lock/unlock flow. `completion` checks whether the app, extension, hooks, and watcher are connected.
 
-- Unlocked mode leaves X alone and ignores Codex starts
-- Locked mode locks idle X
-- Manual unlock is disabled
-- Codex/dev start can unlock
-- Stop locks X
-- Notify fallback locks X
-- Session watcher start/stop works
+## Troubleshooting
+
+If X stays usable while XLock is locked, reload the extension in `arc://extensions` or `chrome://extensions`, then hard refresh X with `Cmd+Shift+R`.
+
+If **Run Health Check** says the extension heartbeat is old, open X in the browser where the extension is installed.
+
+If Codex does not unlock X while working, run **Install/Repair Codex Hooks** again and trust the hook in Codex if prompted.
 
 ## Privacy
 
 This app runs locally. It watches local Codex session files to detect turn start/end events and talks to a local browser extension over `localhost`. It does not send data to a server.
 
-Do not commit the `artifacts/` directory. It contains local logs and runtime state.
+Runtime state, logs, and the local API token are stored in `~/Library/Application Support/XLock`.
 
 ## Roadmap
 
-- Native macOS menu bar app
-- One-click Codex integration install/repair
+- Code signing and notarization
+- Chrome Web Store packaging
+- Auto-update support
 - Browser extension publishing
 - Cleaner onboarding for Arc and Chrome
-- Config UI for preferred browser and watched projects
+- Project-scoped hook setup in the native app

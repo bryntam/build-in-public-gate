@@ -8,12 +8,14 @@ import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const baseUrl = process.env.BIPG_URL || "http://localhost:47831";
+const dataDir = process.env.XLOCK_DATA_DIR || resolve(homedir(), "Library/Application Support/XLock");
 const sessionsRoot = process.env.BIPG_SESSIONS_ROOT || resolve(homedir(), ".codex/sessions");
 const forcedSessionFile = process.env.BIPG_SESSION_FILE || null;
 const pollMs = Number(process.env.BIPG_WATCH_POLL_MS || 1000);
 const startAtEnd = process.env.BIPG_WATCH_START_AT_END !== "0";
 const once = process.env.BIPG_WATCH_ONCE === "1";
-const logPath = resolve(root, "artifacts/session-watch-events.jsonl");
+const logPath = resolve(dataDir, "session-watch-events.jsonl");
+const authPath = resolve(dataDir, "auth.json");
 
 let watchedFile = null;
 let offset = 0;
@@ -26,9 +28,21 @@ async function log(event) {
   })}\n`);
 }
 
+async function readToken() {
+  if (process.env.BIPG_TOKEN) return process.env.BIPG_TOKEN;
+  try {
+    const auth = JSON.parse(await readFile(authPath, "utf8"));
+    return typeof auth.token === "string" ? auth.token : null;
+  } catch {
+    return null;
+  }
+}
+
 async function post(path) {
+  const token = await readToken();
   const response = await fetch(`${baseUrl}${path}`, {
     method: "POST",
+    headers: token ? { "x-xlock-token": token } : {},
     signal: AbortSignal.timeout(2000)
   });
   await log({ stage: response.ok ? "posted" : "post-failed", path, status: response.status });

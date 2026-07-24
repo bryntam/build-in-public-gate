@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { homedir } from "node:os";
@@ -9,14 +9,29 @@ import { fileURLToPath } from "node:url";
 const root = dirname(fileURLToPath(import.meta.url));
 const baseUrl = process.env.BIPG_URL || "http://localhost:47831";
 const command = process.argv[2] || "status";
-const hookLogPath = resolve(root, "artifacts/hook-events.jsonl");
-const hookWatchPath = resolve(root, "artifacts/hook-watch.json");
-const notifyLogPath = resolve(root, "artifacts/notify-events.jsonl");
-const sessionWatchLogPath = resolve(root, "artifacts/session-watch-events.jsonl");
-const guardedWorkspace = resolve(process.env.BIPG_WORKSPACE || process.cwd());
+const dataDir = process.env.XLOCK_DATA_DIR || resolve(homedir(), "Library/Application Support/XLock");
+const hookLogPath = resolve(dataDir, "hook-events.jsonl");
+const authPath = resolve(dataDir, "auth.json");
+const hookWatchPath = resolve(dataDir, "hook-watch.json");
+const notifyLogPath = resolve(dataDir, "notify-events.jsonl");
+const sessionWatchLogPath = resolve(dataDir, "session-watch-events.jsonl");
+const guardedWorkspace = process.env.BIPG_WORKSPACE ? resolve(process.env.BIPG_WORKSPACE) : null;
+
+async function readToken() {
+  if (process.env.BIPG_TOKEN) return process.env.BIPG_TOKEN;
+  try {
+    const auth = JSON.parse(await readFile(authPath, "utf8"));
+    return typeof auth.token === "string" ? auth.token : null;
+  } catch {
+    return null;
+  }
+}
 
 async function api(path, options = {}) {
-  const response = await fetch(`${baseUrl}${path}`, options);
+  const token = await readToken();
+  const headers = { ...(options.headers || {}) };
+  if (token) headers["x-xlock-token"] = token;
+  const response = await fetch(`${baseUrl}${path}`, { ...options, headers });
   const payload = await response.json();
   if (!response.ok || !payload.ok) throw new Error(payload.error || `HTTP ${response.status}`);
   return payload.data;
@@ -68,35 +83,72 @@ async function startScreen(name, commandLine) {
   return { started: true, name };
 }
 
+async function stopScreen(name) {
+  if (!await screenRunning(name)) return { stopped: false, name };
+  const result = await collectProcess(spawn("screen", ["-S", name, "-X", "quit"], {
+    cwd: root,
+    stdio: ["ignore", "pipe", "pipe"]
+  }));
+  return { stopped: result.code === 0, name };
+}
+
 async function launchApp() {
   const service = await serviceReachable()
     ? { started: false, name: "port 47831" }
     : await startScreen(
       "bipg-local",
-      `cd '${root}' && npm start >> artifacts/service-screen.log 2>&1`
+      `cd '${root}' && npm start >> '${resolve(dataDir, "service-screen.log")}' 2>&1`
     );
   const watcher = await startScreen(
     "bipg-session-watcher",
-    `cd '${root}' && npm run watch-sessions >> artifacts/session-watcher-screen.log 2>&1`
+    `cd '${root}' && npm run watch-sessions >> '${resolve(dataDir, "session-watcher-screen.log")}' 2>&1`
   );
   return { service, watcher };
 }
 
 async function installHooks() {
   const node = process.execPath;
+  const token = await readToken();
   const bridge = resolve(root, "scripts/codex-hook-bridge.mjs");
-  const start = `BIPG_WORKSPACE='${guardedWorkspace}' '${node}' '${bridge}' start`;
-  const stop = `BIPG_WORKSPACE='${guardedWorkspace}' '${node}' '${bridge}' stop`;
-  const hooks = {
-    hooks: {
-      UserPromptSubmit: [{ hooks: [{ type: "command", command: start, timeout: 5, statusMessage: "Opening X while Codex works" }] }],
-      PreToolUse: [{ hooks: [{ type: "command", command: start, timeout: 5, statusMessage: "Opening X while Codex uses tools" }] }],
-      Stop: [{ hooks: [{ type: "command", command: stop, timeout: 5, statusMessage: "Blocking X after Codex stops" }] }]
-    }
+  const envParts = [];
+  if (guardedWorkspace) envParts.push(`BIPG_WORKSPACE='${guardedWorkspace}'`);
+  if (token) envParts.push(`BIPG_TOKEN='${token}'`);
+  const envPrefix = envParts.length ? `${envParts.join(" ")} ` : "";
+  const start = `${envPrefix}'${node}' '${bridge}' start`;
+  const stop = `${envPrefix}'${node}' '${bridge}' stop`;
+  const xlockHooks = {
+    UserPromptSubmit: [{ hooks: [{ type: "command", command: start, timeout: 5, statusMessage: "Opening X while Codex works" }] }],
+    PreToolUse: [{ hooks: [{ type: "command", command: start, timeout: 5, statusMessage: "Opening X while Codex uses tools" }] }],
+    Stop: [{ hooks: [{ type: "command", command: stop, timeout: 5, statusMessage: "Blocking X after Codex stops" }] }]
   };
   const path = resolve(homedir(), ".codex/hooks.json");
+  let existing = { hooks: {} };
+  try {
+    existing = JSON.parse(await readFile(path, "utf8"));
+    const backup = `${path}.xlock-backup-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+    await copyFile(path, backup);
+  } catch {
+    existing = { hooks: {} };
+  }
+
+  const next = { ...existing, hooks: { ...(existing.hooks || {}) } };
+  for (const [event, entries] of Object.entries(xlockHooks)) {
+    const currentEntries = Array.isArray(next.hooks[event]) ? next.hooks[event] : [];
+    next.hooks[event] = [
+      ...currentEntries
+        .map((entry) => ({
+          ...entry,
+          hooks: Array.isArray(entry.hooks)
+            ? entry.hooks.filter((hook) => typeof hook.command !== "string" || !hook.command.includes("codex-hook-bridge.mjs"))
+            : entry.hooks
+        }))
+        .filter((entry) => !Array.isArray(entry.hooks) || entry.hooks.length > 0),
+      ...entries
+    ];
+  }
+
   await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, `${JSON.stringify(hooks, null, 2)}\n`);
+  await writeFile(path, `${JSON.stringify(next, null, 2)}\n`);
   return path;
 }
 
@@ -268,7 +320,7 @@ async function runNotifyProbe() {
 }
 
 async function runSessionWatcherProbe() {
-  const probeFile = resolve(root, "artifacts/session-watcher-probe.jsonl");
+  const probeFile = resolve(dataDir, "session-watcher-probe.jsonl");
   const now = new Date().toISOString();
   const events = [
     {
@@ -321,6 +373,11 @@ if (command === "status") {
   console.log(`Session watcher: ${result.watcher.started ? "started" : "already running"} (${result.watcher.name})`);
   await new Promise((resolve) => setTimeout(resolve, 1000));
   console.log(await api("/status"));
+} else if (command === "stop-app") {
+  const watcher = await stopScreen("bipg-session-watcher");
+  const service = await stopScreen("bipg-local");
+  console.log(`Session watcher: ${watcher.stopped ? "stopped" : "not running"} (${watcher.name})`);
+  console.log(`Service: ${service.stopped ? "stopped" : "not running"} (${service.name})`);
 } else if (command === "start") {
   console.error("Manual start is disabled. X only unlocks from a Codex build signal.");
   process.exit(1);
@@ -331,7 +388,7 @@ if (command === "status") {
 } else if (command === "end") {
   console.log(await api("/session/end", { method: "POST" }));
 } else if (command === "hook-install") {
-  console.log(`Installed guarded global hooks at ${await installHooks()}`);
+  console.log(`Installed XLock hooks at ${await installHooks()}`);
 } else if (command === "hook-status") {
   console.log(`Hook bridge: ${resolve(root, "scripts/codex-hook-bridge.mjs")}`);
   console.log(`Service: ${baseUrl}`);
@@ -343,7 +400,7 @@ if (command === "status") {
 } else if (command === "watch-hooks") {
   await startHookWatch();
   console.log("Hook watch started.");
-  console.log(`Now send a new Codex prompt from ${guardedWorkspace}, then run npm run hook-status.`);
+  console.log(`Now send a new Codex prompt from ${guardedWorkspace || "any workspace"}, then run npm run hook-status.`);
 } else if (command === "probe-cli-hooks") {
   console.log("Running Codex CLI hook probe...");
   const result = await runCodexCliHookProbe();
@@ -407,17 +464,18 @@ if (command === "status") {
   const locked = await api("/gate/lock", { method: "POST" });
   if (locked.locked !== true || locked.twitterAllowed !== false) throw new Error("Lock did not lock idle X.");
   await api("/session/end", { method: "POST" });
-  const lockedOut = await fetch(`${baseUrl}/session/start`, { method: "POST" });
+  const unauthorized = await fetch(`${baseUrl}/gate/unlock`, { method: "POST" });
+  if (unauthorized.status !== 401) throw new Error("Unauthenticated POST was not rejected.");
+  const token = await readToken();
+  const lockedOut = await fetch(`${baseUrl}/session/start`, { method: "POST", headers: { "x-xlock-token": token || "" } });
   if (lockedOut.status !== 403) throw new Error("Manual start loophole is still open.");
-  const started = await api("/dev/session/start", { method: "POST" });
-  if (started.mode !== "building" || started.twitterAllowed !== true || started.sessionSource !== "dev") throw new Error("Dev start did not unlock X for proof.");
-  const ended = await api("/session/end", { method: "POST" });
-  if (ended.mode !== "idle" || ended.twitterAllowed !== false) throw new Error("Manual end did not lock X.");
   const hookStarted = await api("/codex-hook/start", { method: "POST" });
   if (hookStarted.mode !== "building" || hookStarted.sessionSource !== "codex") throw new Error("Hook start did not create a Codex session.");
   const hookEnded = await api("/codex-hook/stop", { method: "POST" });
   if (hookEnded.mode !== "idle" || hookEnded.twitterAllowed !== false) throw new Error("Hook stop did not lock X.");
-  const notifyStarted = await api("/dev/session/start", { method: "POST" });
+  const devStart = await fetch(`${baseUrl}/dev/session/start`, { method: "POST", headers: { "x-xlock-token": token || "" } });
+  if (devStart.status !== 404) throw new Error("Dev session endpoint is enabled in release mode.");
+  const notifyStarted = await api("/codex-hook/start", { method: "POST" });
   if (notifyStarted.mode !== "building" || notifyStarted.twitterAllowed !== true) throw new Error("Notify proof could not start a build session.");
   const notifyResult = await runNotifyProbe();
   if (notifyResult.code !== 0) throw new Error(`Notify wrapper exited ${notifyResult.code}.`);
@@ -431,6 +489,6 @@ if (command === "status") {
   console.log("Proof OK");
   console.log(`Started from ${initial.mode}; ended ${watcherEnded.mode}, twitter=${watcherEnded.twitterAllowed ? "unlocked" : "locked"}`);
 } else {
-  console.error("Usage: node cli.mjs status|launch|lock|unlock|start|end|hook-install|hook-status|trust-hooks|watch-hooks|probe-cli-hooks|probe-notify|probe-session-watcher|completion|proof");
+  console.error("Usage: node cli.mjs status|launch|stop-app|lock|unlock|start|end|hook-install|hook-status|trust-hooks|watch-hooks|probe-cli-hooks|probe-notify|probe-session-watcher|completion|proof");
   process.exit(2);
 }
